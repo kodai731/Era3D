@@ -727,23 +727,21 @@ class MVAttnProcessor:
             value = rearrange(value, "(b v) (h w) c -> (b h) (v w) c", v=num_views, h=height)
             query = rearrange(query, "(b v) (h w) c -> (b h) (v w) c", v=num_views, h=height) # torch.Size([192, 384, 320])
 
-        query = attn.head_to_batch_dim(query).contiguous()
-        key = attn.head_to_batch_dim(key).contiguous()
-        value = attn.head_to_batch_dim(value).contiguous()
-        
-        attention_probs = attn.get_attention_scores(query, key, attention_mask)
-        hidden_states = torch.bmm(attention_probs, value)
-        hidden_states = attn.batch_to_head_dim(hidden_states)
+        head_dim = query.shape[-1] // attn.heads
+        query = query.view(-1, query.shape[1], attn.heads, head_dim).transpose(1, 2)
+        key = key.view(-1, key.shape[1], attn.heads, head_dim).transpose(1, 2)
+        value = value.view(-1, value.shape[1], attn.heads, head_dim).transpose(1, 2)
 
-        # linear proj
+        hidden_states = F.scaled_dot_product_attention(query, key, value, attn_mask=None)
+        hidden_states = hidden_states.transpose(1, 2).reshape(-1, hidden_states.shape[2], attn.heads * head_dim)
+
         hidden_states = attn.to_out[0](hidden_states)
-        # dropout
         hidden_states = attn.to_out[1](hidden_states)
         if cd_attention_mid:
             hidden_states = rearrange(hidden_states, "(b h) (v w) c -> b v h w c", v=num_views, h=height)
-            hidden_states_0, hidden_states_1 = torch.chunk(hidden_states, dim=3, chunks=2)  # b v h w c
-            hidden_states = torch.cat([hidden_states_0, hidden_states_1], dim=0)  # 2b v h w c
-            hidden_states = rearrange(hidden_states, "b v h w c -> (b v) (h w) c", v=num_views, h=height) 
+            hidden_states_0, hidden_states_1 = torch.chunk(hidden_states, dim=3, chunks=2)
+            hidden_states = torch.cat([hidden_states_0, hidden_states_1], dim=0)
+            hidden_states = rearrange(hidden_states, "b v h w c -> (b v) (h w) c", v=num_views, h=height)
         else:
             hidden_states = rearrange(hidden_states, "(b h) (v w) c -> (b v) (h w) c", v=num_views, h=height)
         if input_ndim == 4:
@@ -753,7 +751,7 @@ class MVAttnProcessor:
             hidden_states = hidden_states + residual
 
         hidden_states = hidden_states / attn.rescale_output_factor
-        
+
         return hidden_states
 
 
@@ -1012,21 +1010,21 @@ class JointAttnProcessor:
         query = transpose(query)
 
         
-        query = attn.head_to_batch_dim(query).contiguous()
-        key = attn.head_to_batch_dim(key).contiguous()
-        value = attn.head_to_batch_dim(value).contiguous()
+        inner_dim = query.shape[-1]
+        head_dim = inner_dim // attn.heads
+        query = query.view(-1, query.shape[1], attn.heads, head_dim).transpose(1, 2)
+        key = key.view(-1, key.shape[1], attn.heads, head_dim).transpose(1, 2)
+        value = value.view(-1, value.shape[1], attn.heads, head_dim).transpose(1, 2)
 
-        attention_probs = attn.get_attention_scores(query, key, attention_mask)
-        hidden_states = torch.bmm(attention_probs, value)
-        hidden_states = attn.batch_to_head_dim(hidden_states)
+        hidden_states = F.scaled_dot_product_attention(query, key, value, attn_mask=None)
+        hidden_states = hidden_states.transpose(1, 2).reshape(-1, hidden_states.shape[2], inner_dim)
 
-        
-        # linear proj
         hidden_states = attn.to_out[0](hidden_states)
-        # dropout
         hidden_states = attn.to_out[1](hidden_states)
 
-        hidden_states = torch.cat([hidden_states[:, 0], hidden_states[:, 1]], dim=0)  # 2bv hw c
+        hidden_states_normal, hidden_states_color = torch.chunk(hidden_states, dim=1, chunks=2)
+        hidden_states = torch.cat([hidden_states_normal, hidden_states_color], dim=0)
+
         if input_ndim == 4:
             hidden_states = hidden_states.transpose(-1, -2).reshape(batch_size, channel, height, width)
 
@@ -1034,5 +1032,5 @@ class JointAttnProcessor:
             hidden_states = hidden_states + residual
 
         hidden_states = hidden_states / attn.rescale_output_factor
-        
+
         return hidden_states
